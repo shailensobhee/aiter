@@ -572,7 +572,8 @@ def test_unit_fresh_buckets(layout, quant):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2")
+    "layout",
+    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
@@ -745,7 +746,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2")
+    "layout",
+    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
 )
 def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
     """A large-input call of fewer than LARGE_M_MIN_TOKENS rows launches the config of LARGE_M_MIN_TOKENS, one the
@@ -1630,7 +1632,10 @@ _ROUTED_LAYOUTS = {
         for world, redundants in V41_FLASH_REDUNDANT.items()
         for redundant in redundants
     },
+    "r1_v3_ep8": R1_V3_SHAPE,
 }
+# (topk, swiglu_limit) a routed instance of the layout is built with; (6, 10.0) unless listed.
+_ROUTED_TOPK_CLAMP = {"r1_v3_ep8": (R1_V3_SHAPE["topk"], KIMI_K26["swiglu_limit"])}
 
 
 def _offline_moe(world, epr, model_dim, inter_dim, num_cu=256, **kw):
@@ -1678,15 +1683,16 @@ def test_routed_instance_routes(layout, quant, mtpr):
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
+    topk, swiglu_limit = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
     moe = _offline_moe(
         world,
         epr,
         model_dim,
         inter_dim,
-        topk=6,
+        topk=topk,
         quant=quant,
         max_tok_per_rank=mtpr,
-        swiglu_limit=10.0,
+        swiglu_limit=swiglu_limit,
     )
     plan = moe._bundle_plan
     small = small_m_mtprs_for(mtpr)
@@ -1723,7 +1729,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         "model_dim": model_dim,
         "inter_dim": inter_dim,
         "experts": world * epr,
-        "topk": 6,
+        "topk": topk,
     }
     shared = [
         SmallMRuntime.payload_capacity(max_tok_per_rank=m, a_dtype=a_dtype, **fused)
@@ -1795,10 +1801,21 @@ def test_every_call_takes_a_built_route():
     untuned = []
     for quant in ("a8w4", "a4w4"):
         nets += [{**net, "quant": quant} for net, _ in _BORROWED_TUNES.values()]
-        for shape in _ROUTED_LAYOUTS.values():
-            world, epr, model_dim, inter_dim = shape.values()
-            dims = {"model_dim": model_dim, "inter_dim": inter_dim, "quant": quant}
-            nets.append({**V4_PRO, **dims, "world_size": world, "experts": world * epr})
+        for layout, shape in _ROUTED_LAYOUTS.items():
+            topk, swiglu_limit = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
+            world, epr = shape["world_size"], shape["experts_per_rank"]
+            dims = {"model_dim": shape["model_dim"], "inter_dim": shape["inter_dim"]}
+            nets.append(
+                {
+                    **V4_PRO,
+                    **dims,
+                    "quant": quant,
+                    "world_size": world,
+                    "experts": world * epr,
+                    "topk": topk,
+                    "swiglu_limit": swiglu_limit,
+                }
+            )
         untuned += [_untuned(*layout, quant) for layout in _UNTUNED_LAYOUTS]
     buckets = FUSED_TOKEN_BUCKETS
     edges = {
@@ -1871,12 +1888,13 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
+    topk, _ = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
     fused = {
         "world_size": world,
         "model_dim": model_dim,
         "inter_dim": inter_dim,
         "experts": world * epr,
-        "topk": 6,
+        "topk": topk,
         "max_tok_per_rank": mtpr,
     }
     fp8 = LargeMRuntime.payload_capacity(a_dtype="fp8", **fused)
@@ -1891,7 +1909,7 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
         config,
         model_dim=model_dim,
         inter_dim=inter_dim,
-        topk=6,
+        topk=topk,
         npes=world,
         mtpr=mtpr,
         experts_per_rank=epr,
@@ -2073,7 +2091,7 @@ _A4W4_FUSED_DIGESTS = {
 
 
 def _fused_digest_table(layout, quant):
-    shape = {**_ROUTED_LAYOUTS, "r1_v3_ep8": R1_V3_SHAPE}[layout]
+    shape = _ROUTED_LAYOUTS[layout]
     table = {}
     for mtpr in (256, 512):
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
@@ -2100,6 +2118,23 @@ def test_r1_v3_quants_take_one_tune():
     assert _fused_digest_table("r1_v3_ep8", "a8w4") == _fused_digest_table(
         "r1_v3_ep8", "a4w4"
     )
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_r1_v3_large_m_configs(quant):
+    """EP8 R1 / V3 large-input kernels (both quants) send a token row to a destination once and take the 128-row
+    GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues (epi_lean bit 4, epi_vec) at every
+    capacity (32768 included: with unit128 GEMM2 skip_pad fits there).
+    """
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
+            k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+            assert k1.dedup_rows, (mtpr, bucket)
+            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+            assert k2.unit128_a_look == 1, (mtpr, bucket)
+            assert k1.khalf_pipe, (mtpr, bucket)
+            assert k1.epi_lean & 16 and k2.epi_vec, (mtpr, bucket)
 
 
 # Muse Spark's large-input A4W4 configs at every capacity and bucket.
@@ -2594,8 +2629,15 @@ def test_large_m_cu_fit():
     keys = ("world_size", "experts_per_rank", "model_dim", "inter_dim", "topk", "quant")
     layouts = {tuple(job[k] for k in keys) for job in aot.production_jobs()}
     layouts |= {
-        (s["world_size"], s["experts_per_rank"], s["model_dim"], s["inter_dim"], 6, q)
-        for s in _ROUTED_LAYOUTS.values()
+        (
+            s["world_size"],
+            s["experts_per_rank"],
+            s["model_dim"],
+            s["inter_dim"],
+            _ROUTED_TOPK_CLAMP.get(name, (6, 10.0))[0],
+            q,
+        )
+        for name, s in _ROUTED_LAYOUTS.items()
         for q in FUSED_QUANTS
     }
     for layout in sorted(layouts):
